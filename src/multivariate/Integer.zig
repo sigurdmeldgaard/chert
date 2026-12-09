@@ -1244,12 +1244,12 @@ pub const Integer = struct {
             const max_grid: usize = @min(@as(usize, 32768), std.math.mul(usize, 8, std.math.mul(usize, m, n) catch 32768) catch 32768);
             var ok = true;
             for (0..nv) |v| {
-                const bv64 = deg_a[v] + deg_b[v] + 1;
-                if (bv64 > max_grid) {
+                const sum_deg = deg_a[v] + deg_b[v];
+                if (sum_deg >= max_grid) {
                     ok = false;
                     break;
                 }
-                const bv: usize = @intCast(bv64);
+                const bv: usize = @intCast(sum_deg + 1);
                 B[v] = bv;
                 max_tot += bv - 1;
                 grid_size = std.math.mul(usize, grid_size, bv) catch {

@@ -616,8 +616,14 @@ pub const Rational = struct {
             } else {
                 // Divide out g = gcd(lead, lc_b); scale everything by mult = lc_b / g only if needed!
                 try g_tmp.gcd(alloc, lead, lc_b);
-                mult.divExact(alloc, lc_b, &g_tmp) catch unreachable;
-                lead_red.divExact(alloc, lead, &g_tmp) catch unreachable;
+                mult.divExact(alloc, lc_b, &g_tmp) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DivisionByZero => unreachable,
+                };
+                lead_red.divExact(alloc, lead, &g_tmp) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DivisionByZero => unreachable,
+                };
                 if (mult.isNegative()) {
                     try mult.negate(alloc);
                     try lead_red.negate(alloc);
@@ -871,7 +877,10 @@ pub const Rational = struct {
             defer lc.deinit(alloc);
             var lc_inv = RationalCoeff.zero;
             defer lc_inv.deinit(alloc);
-            lc_inv.inv(alloc, &lc) catch unreachable;
+            lc_inv.inv(alloc, &lc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero => unreachable,
+            };
             var g = try self.scale(alloc, &lc_inv);
             errdefer g.deinit(alloc);
             const s = try fromConstant(alloc, &lc_inv);
@@ -882,7 +891,10 @@ pub const Rational = struct {
             defer lc.deinit(alloc);
             var lc_inv = RationalCoeff.zero;
             defer lc_inv.deinit(alloc);
-            lc_inv.inv(alloc, &lc) catch unreachable;
+            lc_inv.inv(alloc, &lc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero => unreachable,
+            };
             var g = try other.scale(alloc, &lc_inv);
             errdefer g.deinit(alloc);
             const t = try fromConstant(alloc, &lc_inv);
@@ -893,9 +905,15 @@ pub const Rational = struct {
         if (self.num.coeffs.len >= 5 and other.num.coeffs.len >= 5) {
             var g_int = try self.num.gcd(alloc, &other.num);
             defer g_int.deinit(alloc);
-            var a0 = self.num.divExact(alloc, &g_int) catch unreachable;
+            var a0 = self.num.divExact(alloc, &g_int) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero, error.NonExactDivision => unreachable,
+            };
             defer a0.deinit(alloc);
-            var b0 = other.num.divExact(alloc, &g_int) catch unreachable;
+            var b0 = other.num.divExact(alloc, &g_int) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero, error.NonExactDivision => unreachable,
+            };
             defer b0.deinit(alloc);
 
             if (a0.coeffs.len > 1 and b0.coeffs.len > 1) {
@@ -1158,20 +1176,24 @@ pub const Rational = struct {
             try lcm_val.lcm(alloc, &lcm_val, &idx_int);
         }
 
-        const buf = try alloc.alloc(IntegerCoeff, out_len);
-        @memset(buf, .zero);
-        errdefer freeIntSlice(alloc, buf);
+        var buf: ?[]IntegerCoeff = try alloc.alloc(IntegerCoeff, out_len);
+        @memset(buf.?, .zero);
+        errdefer if (buf) |b| freeIntSlice(alloc, b);
 
         var mult = IntegerCoeff.zero;
         defer mult.deinit(alloc);
         for (0..n) |i| {
             if (self.num.coeffs[i].isZero()) continue;
             try idx_int.setU64(alloc, @intCast(i + 1));
-            mult.divExact(alloc, &lcm_val, &idx_int) catch unreachable;
-            try buf[i + 1].mul(alloc, &self.num.coeffs[i], &mult);
+            mult.divExact(alloc, &lcm_val, &idx_int) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero => unreachable,
+            };
+            try buf.?[i + 1].mul(alloc, &self.num.coeffs[i], &mult);
         }
 
-        var num_poly = try polyIntFromOwned(alloc, buf);
+        var num_poly = try polyIntFromOwned(alloc, buf.?);
+        buf = null;
         errdefer num_poly.deinit(alloc);
         var den_out = IntegerCoeff.zero;
         errdefer den_out.deinit(alloc);
@@ -1314,7 +1336,7 @@ pub const Rational = struct {
         errdefer g.deinit(alloc);
         var k: usize = 16;
         while (k < n) {
-            const k2 = @min(2 * k, n);
+            const k2 = @min(k +| k, n);
             const hi_len = k2 - k;
             var ag = try a.mulLow(alloc, &g, k2);
             defer ag.deinit(alloc);
@@ -1365,7 +1387,7 @@ pub const Rational = struct {
 
         var k: usize = 1;
         while (k < n) {
-            const k2 = @min(2 * k, n);
+            const k2 = @min(k +| k, n);
             const hi_len = k2 - k;
             // A * G_num ≡ G_den (mod x^k) => high part H = (A * G_num)[k..k2]
             // G_next_num = G_num * G_den - x^k * ((H * G_num) mod x^{hi_len}), G_next_den = G_den^2.
@@ -1387,10 +1409,12 @@ pub const Rational = struct {
             }
             g_num.deinit(alloc);
             g_num = g_scaled;
+            g_scaled = PolyInt.initZero();
             try g_den.mul(alloc, &g_den, &g_den);
 
             // Keep denominator minimal by dividing out common content with g_den.
             var g_cand = Rational{ .num = g_num, .den = g_den };
+            errdefer g_cand.deinit(alloc);
             g_num = PolyInt.initZero();
             g_den = .one;
             try g_cand.canonicalize(alloc);
@@ -1469,9 +1493,9 @@ pub const Rational = struct {
             try lcm_val.lcm(alloc, &lcm_val, &k_int);
         }
 
-        const num_buf = try alloc.alloc(IntegerCoeff, n);
-        @memset(num_buf, .zero);
-        errdefer freeIntSlice(alloc, num_buf);
+        var num_buf: ?[]IntegerCoeff = try alloc.alloc(IntegerCoeff, n);
+        @memset(num_buf.?, .zero);
+        errdefer if (num_buf) |nb| freeIntSlice(alloc, nb);
 
         var d_scale = IntegerCoeff.one;
         defer d_scale.deinit(alloc);
@@ -1482,9 +1506,12 @@ pub const Rational = struct {
             idx -= 1;
             if (!b[idx].isZero()) {
                 try k_int.setU64(alloc, @intCast(idx));
-                mult.divExact(alloc, &lcm_val, &k_int) catch unreachable;
+                mult.divExact(alloc, &lcm_val, &k_int) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DivisionByZero => unreachable,
+                };
                 if (!d_scale.isOne()) try mult.mul(alloc, &mult, &d_scale);
-                try num_buf[idx].mul(alloc, &b[idx], &mult);
+                try num_buf.?[idx].mul(alloc, &b[idx], &mult);
             }
             if (!self.den.isOne()) try d_scale.mul(alloc, &d_scale, &self.den);
         }
@@ -1492,7 +1519,8 @@ pub const Rational = struct {
         var den_out = IntegerCoeff.zero;
         errdefer den_out.deinit(alloc);
         try den_out.mul(alloc, &lcm_val, &d_scale);
-        var num_poly = try polyIntFromOwned(alloc, num_buf);
+        var num_poly = try polyIntFromOwned(alloc, num_buf.?);
+        num_buf = null;
         errdefer num_poly.deinit(alloc);
         return fromNumDenCanonical(alloc, &num_poly, &den_out);
     }
@@ -1727,9 +1755,9 @@ pub const Rational = struct {
         }
 
         // Convert b_k / ((2d)^k * k!) to shared denominator D = (2d)^(n-1) * (n-1)!.
-        const num_buf = try alloc.alloc(IntegerCoeff, n);
-        @memset(num_buf, .zero);
-        errdefer freeIntSlice(alloc, num_buf);
+        var num_buf: ?[]IntegerCoeff = try alloc.alloc(IntegerCoeff, n);
+        @memset(num_buf.?, .zero);
+        errdefer if (num_buf) |nb| freeIntSlice(alloc, nb);
 
         var scale_k = IntegerCoeff.one;
         defer scale_k.deinit(alloc);
@@ -1738,7 +1766,7 @@ pub const Rational = struct {
         var idx: usize = n;
         while (idx > 0) {
             idx -= 1;
-            if (!b[idx].isZero()) try num_buf[idx].mul(alloc, &b[idx], &scale_k);
+            if (!b[idx].isZero()) try num_buf.?[idx].mul(alloc, &b[idx], &scale_k);
             if (idx > 0) {
                 try k_int.setU64(alloc, @intCast(idx));
                 try scale_k.mul(alloc, &scale_k, &k_int);
@@ -1748,7 +1776,8 @@ pub const Rational = struct {
 
         var den_out = try scale_k.clone(alloc);
         errdefer den_out.deinit(alloc);
-        var poly_num = try polyIntFromOwned(alloc, num_buf);
+        var poly_num = try polyIntFromOwned(alloc, num_buf.?);
+        num_buf = null;
         errdefer poly_num.deinit(alloc);
         return fromNumDenCanonical(alloc, &poly_num, &den_out);
     }
@@ -1773,7 +1802,7 @@ pub const Rational = struct {
 
         var k: usize = 1;
         while (k < n) {
-            const k2 = @min(2 * k, n);
+            const k2 = @min(k +| k, n);
             const hi_len = k2 - k;
             var h2 = try h_num.mulLow(alloc, &h_num, k2);
             defer h2.deinit(alloc);
@@ -1912,12 +1941,12 @@ pub const Rational = struct {
             }
         }
 
-        const s_num_buf = if (want_sin) try alloc.alloc(IntegerCoeff, n) else &[_]IntegerCoeff{};
-        if (want_sin) @memset(s_num_buf, .zero);
-        errdefer if (want_sin) freeIntSlice(alloc, s_num_buf);
-        const c_num_buf = if (want_cos) try alloc.alloc(IntegerCoeff, n) else &[_]IntegerCoeff{};
-        if (want_cos) @memset(c_num_buf, .zero);
-        errdefer if (want_cos) freeIntSlice(alloc, c_num_buf);
+        var s_num_buf: ?[]IntegerCoeff = if (want_sin) try alloc.alloc(IntegerCoeff, n) else null;
+        if (s_num_buf) |sb_out| @memset(sb_out, .zero);
+        errdefer if (s_num_buf) |sb_out| freeIntSlice(alloc, sb_out);
+        var c_num_buf: ?[]IntegerCoeff = if (want_cos) try alloc.alloc(IntegerCoeff, n) else null;
+        if (c_num_buf) |cb_out| @memset(cb_out, .zero);
+        errdefer if (c_num_buf) |cb_out| freeIntSlice(alloc, cb_out);
 
         var scale_k = IntegerCoeff.one;
         defer scale_k.deinit(alloc);
@@ -1927,8 +1956,12 @@ pub const Rational = struct {
         var idx: usize = n;
         while (idx > 0) {
             idx -= 1;
-            if (want_sin and !sb[idx].isZero()) try s_num_buf[idx].mul(alloc, &sb[idx], &scale_k);
-            if (want_cos and !cb[idx].isZero()) try c_num_buf[idx].mul(alloc, &cb[idx], &scale_k);
+            if (s_num_buf) |sb_out| {
+                if (!sb[idx].isZero()) try sb_out[idx].mul(alloc, &sb[idx], &scale_k);
+            }
+            if (c_num_buf) |cb_out| {
+                if (!cb[idx].isZero()) try cb_out[idx].mul(alloc, &cb[idx], &scale_k);
+            }
             if (idx > 0) {
                 try k_int.setU64(alloc, @intCast(idx));
                 try scale_k.mul(alloc, &scale_k, &k_int);
@@ -1938,8 +1971,9 @@ pub const Rational = struct {
 
         var sin_p = initZero();
         errdefer sin_p.deinit(alloc);
-        if (want_sin) {
-            var s_poly = try polyIntFromOwned(alloc, s_num_buf);
+        if (s_num_buf) |sb_out| {
+            var s_poly = try polyIntFromOwned(alloc, sb_out);
+            s_num_buf = null;
             errdefer s_poly.deinit(alloc);
             var s_den = try scale_k.clone(alloc);
             errdefer s_den.deinit(alloc);
@@ -1947,8 +1981,9 @@ pub const Rational = struct {
         }
 
         var cos_p = initZero();
-        if (want_cos) {
-            var c_poly = try polyIntFromOwned(alloc, c_num_buf);
+        if (c_num_buf) |cb_out| {
+            var c_poly = try polyIntFromOwned(alloc, cb_out);
+            c_num_buf = null;
             errdefer c_poly.deinit(alloc);
             var c_den = try scale_k.clone(alloc);
             errdefer c_den.deinit(alloc);

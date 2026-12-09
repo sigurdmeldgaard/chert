@@ -514,19 +514,27 @@ fn convolvePrime49(
     }
 }
 
-fn primesNeeded49(m: u64, min_len: usize) u8 {
-    if (m <= 1) return 1;
+fn cyclicMaxTerms(a_len: usize, b_len: usize, n: usize) u128 {
+    if (a_len == 0 or b_len == 0) return 0;
+    const na: u128 = a_len;
+    const nb: u128 = b_len;
+    const nn: u128 = n;
+    return @min(((na + nn - 1) / nn) * nb, ((nb + nn - 1) / nn) * na);
+}
+
+fn primesNeeded49(m: u64, max_terms: u128) u8 {
+    if (m <= 1 or max_terms == 0) return 1;
     const m1 = m - 1;
     if (m1 <= (@as(u64, 1) << 62)) {
         const m1_sq: u128 = @as(u128, m1) * @as(u128, m1);
-        const ml: u128 = min_len;
-        if (m1_sq <= (P49_PROD1 - 1) / ml) return 1;
-        if (m1_sq <= (P49_PROD2 - 1) / ml) return 2;
+        if (m1_sq <= (P49_PROD1 - 1) / max_terms) return 1;
+        if (m1_sq <= (P49_PROD2 - 1) / max_terms) return 2;
     }
     const m1_bits: usize = 64 - @as(usize, @clz(m1));
-    const len_bits: usize = 64 - @as(usize, @clz(@as(u64, min_len)));
-    // P0*P1*P2 > 2^146.99
+    const len_bits: usize = 128 - @as(usize, @clz(max_terms));
+    // P0*P1*P2 > 2^146.99, P0*P1*P2*P3 > 2^195.99
     if (2 * m1_bits + len_bits <= 146) return 3;
+    std.debug.assert(2 * m1_bits + len_bits <= 195);
     return 4;
 }
 
@@ -593,7 +601,7 @@ fn mulModNtt49(
     log_n: u5,
 ) Allocator.Error!void {
     const out_len = dst.len;
-    const k_primes = primesNeeded49(mod.m, @min(a.len, b.len));
+    const k_primes = primesNeeded49(mod.m, cyclicMaxTerms(a.len, b.len, n));
     const is_square = (a.ptr == b.ptr and a.len == b.len);
 
     const ntt_f64_len: usize = @as(usize, if (is_square) 1 else 2) * n + 4 * n;
@@ -1017,20 +1025,21 @@ fn convolvePrime32(
     @memcpy(dst, buf_a[0..dst.len]);
 }
 
-fn primesNeeded32(m: u64, min_len: usize) u8 {
-    if (m <= 1) return 1;
+fn primesNeeded32(m: u64, max_terms: u128) u8 {
+    if (m <= 1 or max_terms == 0) return 1;
     const m1 = m - 1;
     if (m1 <= (@as(u64, 1) << 62)) {
         const m1_sq: u128 = @as(u128, m1) * @as(u128, m1);
-        const ml: u128 = min_len;
-        if (m1_sq <= (P32_PROD1 - 1) / ml) return 1;
-        if (m1_sq <= (P32_PROD2 - 1) / ml) return 2;
-        if (m1_sq <= (P32_PROD3 - 1) / ml) return 3;
-        if (m1_sq <= (P32_PROD4 - 1) / ml) return 4;
+        if (m1_sq <= (P32_PROD1 - 1) / max_terms) return 1;
+        if (m1_sq <= (P32_PROD2 - 1) / max_terms) return 2;
+        if (m1_sq <= (P32_PROD3 - 1) / max_terms) return 3;
+        if (m1_sq <= (P32_PROD4 - 1) / max_terms) return 4;
     }
     const m1_bits: usize = 64 - @as(usize, @clz(m1));
-    const len_bits: usize = 64 - @as(usize, @clz(@as(u64, min_len)));
+    const len_bits: usize = 128 - @as(usize, @clz(max_terms));
+    // prod[:5] > 2^148.10, prod[:6] > 2^177.25
     if (2 * m1_bits + len_bits <= 148) return 5;
+    std.debug.assert(2 * m1_bits + len_bits <= 177);
     return 6;
 }
 
@@ -1072,7 +1081,7 @@ fn mulModNtt32(
     log_n: u5,
 ) Allocator.Error!void {
     const res_len = @min(dst.len, n);
-    const k_primes = primesNeeded32(mod.m, @min(a.len, b.len));
+    const k_primes = primesNeeded32(mod.m, cyclicMaxTerms(a.len, b.len, n));
     const is_square = (a.ptr == b.ptr and a.len == b.len);
 
     const ntt_bufs: usize = @as(usize, if (is_square) 1 else 2) * n + 4 * n;

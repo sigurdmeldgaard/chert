@@ -159,9 +159,9 @@ test "matrix.Rational det, inv, charPoly, and solve (unique, underdetermined, in
 
 fn oomWorkloadMat(alloc: std.mem.Allocator) !void {
     var a = try MatRat.fromI64Slice(alloc, 3, 3, &.{
-        2,  1, -1,
+        2,  1,  -1,
         -3, -1, 2,
-        -2, 1, 2,
+        -2, 1,  2,
     });
     defer a.deinit(alloc);
     var b = try MatRat.fromI64Slice(alloc, 3, 1, &.{ 8, -11, -3 });
@@ -176,4 +176,89 @@ fn oomWorkloadMat(alloc: std.mem.Allocator) !void {
 
 test "matrix OOM safety under checkAllAllocationFailures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, oomWorkloadMat, .{});
+}
+
+test "matrix.Integer.rref rescales earlier free columns in Bareiss and rejects unlucky Dixon pivots" {
+    const alloc = std.testing.allocator;
+
+    // Bareiss: [[1, 1, 0], [0, 0, 2]] -> [[1, 1, 0], [0, 0, 1]].
+    var a = try MatInt.initZero(alloc, 2, 3);
+    defer a.deinit(alloc);
+    try a.data[0].setI64(alloc, 1);
+    try a.data[1].setI64(alloc, 1);
+    try a.data[5].setI64(alloc, 2);
+    var rr = try a.rref(alloc);
+    defer rr.deinit(alloc);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, rr.pivots);
+    try std.testing.expect(rr.den.isOne());
+    try std.testing.expectEqual(@as(i64, 1), try rr.num.data[0].toInt(i64));
+    try std.testing.expectEqual(@as(i64, 1), try rr.num.data[1].toInt(i64));
+    try std.testing.expectEqual(@as(i64, 1), try rr.num.data[5].toInt(i64));
+
+    // Bareiss multi-step pivot change (2 -> 3 -> 1) over an earlier free column.
+    var b = try MatInt.initZero(alloc, 3, 4);
+    defer b.deinit(alloc);
+    try b.data[0].setI64(alloc, 2);
+    try b.data[1].setI64(alloc, 1);
+    try b.data[6].setI64(alloc, 3);
+    try b.data[11].setI64(alloc, 1);
+    var rrb = try b.rref(alloc);
+    defer rrb.deinit(alloc);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2, 3 }, rrb.pivots);
+    try std.testing.expectEqual(@as(i64, 2), try rrb.den.toInt(i64));
+    try std.testing.expectEqual(@as(i64, 2), try rrb.num.data[0].toInt(i64));
+    try std.testing.expectEqual(@as(i64, 1), try rrb.num.data[1].toInt(i64));
+
+    // Unlucky CRT prime p = crt_primes_60[0] zeroing col 0 in 6x7 RREF and 6x6 MatRat.inv.
+    const p: i64 = @intCast(chert.primes.crt_primes_60[0]);
+    var m67 = try MatInt.initZero(alloc, 6, 7);
+    defer m67.deinit(alloc);
+    try m67.data[0].setI64(alloc, p);
+    try m67.data[1].setI64(alloc, 1);
+    for (1..6) |r| try m67.data[r * 7 + (r + 1)].setI64(alloc, 1);
+    var rr67 = try m67.rref(alloc);
+    defer rr67.deinit(alloc);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2, 3, 4, 5, 6 }, rr67.pivots);
+    try std.testing.expectEqual(p, try rr67.den.toInt(i64));
+    try std.testing.expectEqual(p, try rr67.num.data[0].toInt(i64));
+    try std.testing.expectEqual(@as(i64, 1), try rr67.num.data[1].toInt(i64));
+
+    var diag_p = try MatRat.initZero(alloc, 6, 6);
+    defer diag_p.deinit(alloc);
+    try diag_p.num.data[0].setI64(alloc, p);
+    for (1..6) |i| try diag_p.num.data[i * 6 + i].setI64(alloc, 1);
+    var inv_p = try diag_p.inv(alloc);
+    defer inv_p.deinit(alloc);
+    try std.testing.expectEqual(p, try inv_p.den.toInt(i64));
+    try std.testing.expectEqual(@as(i64, 1), try inv_p.num.data[0].toInt(i64));
+    for (1..6) |i| try std.testing.expectEqual(p, try inv_p.num.data[i * 6 + i].toInt(i64));
+}
+
+test "matrix.Rational trySolveDixon edge shapes and zero-column singular solve" {
+    const alloc = std.testing.allocator;
+
+    var empty_a = try MatInt.initZero(alloc, 0, 0);
+    defer empty_a.deinit(alloc);
+    var empty_b = try MatInt.initZero(alloc, 0, 1);
+    defer empty_b.deinit(alloc);
+    var empty_sol = (try MatRat.trySolveDixon(alloc, &empty_a, &empty_b)).?;
+    defer empty_sol.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), empty_sol.num.rows);
+    try std.testing.expectEqual(@as(usize, 1), empty_sol.num.cols);
+
+    var rect = try MatInt.initZero(alloc, 2, 3);
+    defer rect.deinit(alloc);
+    try std.testing.expect((try MatRat.trySolveDixon(alloc, &rect, &empty_b)) == null);
+
+    for ([_]i64{ 1, 2 }) |den| {
+        var zero4 = try MatRat.initZero(alloc, 4, 4);
+        defer zero4.deinit(alloc);
+        try zero4.den.setI64(alloc, den);
+        var rhs0 = try MatRat.initZero(alloc, 4, 0);
+        defer rhs0.deinit(alloc);
+        var res = try zero4.solve(alloc, &rhs0);
+        defer res.deinit(alloc);
+        try std.testing.expect(res == .underdetermined);
+        try std.testing.expectEqual(@as(usize, 4), res.underdetermined.nullspace.num.cols);
+    }
 }

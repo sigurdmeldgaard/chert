@@ -213,7 +213,7 @@ pub const Integer = struct {
         const k_bits: usize = if (k_len <= 1) 0 else (64 - @as(usize, @clz(@as(u64, k_len - 1))));
 
         // Fast Path 1A: 100%-exact 4-wide IEEE-754 f64 FMA GEMM when all partial sums < 2^52 < 2^53.
-        if (all_small and max_a_bits + max_b_bits + k_bits <= 52 and m * k_len * n >= 128) {
+        if (all_small and max_a_bits + max_b_bits + k_bits <= 52 and @as(u128, m) * @as(u128, k_len) * @as(u128, n) >= 128) {
             const Vec4 = @Vector(4, f64);
             const n_pad = (n + 3) & ~@as(usize, 3);
             const a_f = try alloc.alloc(f64, m * k_len);
@@ -678,6 +678,16 @@ pub const Integer = struct {
         var sol_rat = (try MatRat.trySolveDixon(alloc, &a_sub, &b_sub)) orelse return null;
         defer sol_rat.deinit(alloc);
 
+        // Verify reduced echelon shape over Q: an unlucky prime can annihilate an earlier column
+        // and shift pivots right, leaving nonzero entries strictly left of a pivot.
+        for (0..rk) |r| {
+            const pc = piv_cols.items[r];
+            for (0..n_free) |j| {
+                if (free_cols[j] >= pc) break;
+                if (!sol_rat.num.data[r * n_free + j].isZero()) return null;
+            }
+        }
+
         // If rank < rows, verify every non-pivot row lies in the row space of the pivot rows:
         // sum_{s=0}^{rk-1} A[orig_i, piv_cols[s]] * N[s, j] == d * A[orig_i, free_cols[j]].
         if (rk < m) {
@@ -733,6 +743,8 @@ pub const Integer = struct {
         errdefer mat.deinit(alloc);
         var pivots: std.ArrayList(usize) = .empty;
         errdefer pivots.deinit(alloc);
+        var free_cols: std.ArrayList(usize) = .empty;
+        defer free_cols.deinit(alloc);
 
         var prev_piv = IntegerCoeff.one;
         defer prev_piv.deinit(alloc);
@@ -753,7 +765,10 @@ pub const Integer = struct {
                     break;
                 }
             }
-            const r_idx = found orelse continue;
+            const r_idx = found orelse {
+                try free_cols.append(alloc, col);
+                continue;
+            };
             if (r_idx != piv_row) {
                 for (col..self.cols) |j| {
                     IntegerCoeff.swap(&mat.data[piv_row * self.cols + j], &mat.data[r_idx * self.cols + j]);
@@ -761,9 +776,23 @@ pub const Integer = struct {
             }
             try piv.set(alloc, &mat.data[piv_row * self.cols + col]);
 
-            // Update existing pivot diagonals `mat[r, pivots[r]] = piv` directly (skipping all other j < col!).
+            // Update existing pivot diagonals `mat[r, pivots[r]] = piv` and rescale earlier free
+            // columns `j < col` in rows above `piv_row` (where row `piv_row` is zero).
             for (pivots.items, 0..) |pc, r| {
                 try mat.data[r * self.cols + pc].set(alloc, &piv);
+            }
+            if (free_cols.items.len > 0 and !piv.eql(&prev_piv)) {
+                for (0..piv_row) |i| {
+                    for (free_cols.items) |fc| {
+                        const cell = &mat.data[i * self.cols + fc];
+                        if (cell.isZero()) continue;
+                        try tmp.mul(alloc, &piv, cell);
+                        cell.divExact(alloc, &tmp, &prev_piv) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.DivisionByZero => unreachable,
+                        };
+                    }
+                }
             }
             for (0..self.rows) |i| {
                 if (i == piv_row) continue;

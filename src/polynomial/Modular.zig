@@ -486,8 +486,10 @@ pub const Modular = struct {
             return;
         }
         const full_len = aa.len + bb.len - 1;
-        if (full_len == n) {
-            return mulSlice(alloc, mod, dst, aa, bb);
+        if (full_len <= n) {
+            try mulSlice(alloc, mod, dst[0..full_len], aa, bb);
+            @memset(dst[full_len..n], 0);
+            return;
         }
         const full = try alloc.alloc(u64, full_len);
         defer alloc.free(full);
@@ -639,7 +641,7 @@ pub const Modular = struct {
             self.inv_rev_f = &.{};
         }
 
-        /// Reduce `a[0..a_len]` (with `a_len <= 2*d`) modulo monic `f` into `dst[0..d]`, returning normalized length.
+        /// Reduce `a[0..a.len]` modulo monic `f` into `dst[0..d]`, returning normalized length.
         fn remSlice(self: *const MonicPreinv, alloc: Allocator, dst: []u64, a: []const u64) Allocator.Error!usize {
             const d = self.f.len - 1;
             var alen = a.len;
@@ -654,6 +656,14 @@ pub const Modular = struct {
                 const rlen = divRemBasecaseInPlace(self.mod, r_tmp, alen, self.f, 1, null);
                 if (rlen > 0) @memcpy(dst[0..rlen], r_tmp[0..rlen]);
                 return rlen;
+            }
+            if (alen > 2 * d) {
+                const a_view = Modular{ .mod = self.mod, .coeffs = @constCast(a[0..alen]) };
+                const f_view = Modular{ .mod = self.mod, .coeffs = @constCast(self.f) };
+                var qr = try a_view.divRemNewton(alloc, &f_view, 1);
+                defer qr.deinit(alloc);
+                if (qr.r.coeffs.len > 0) @memcpy(dst[0..qr.r.coeffs.len], qr.r.coeffs);
+                return qr.r.coeffs.len;
             }
             // Newton remainder for alen <= 2*d:
             const q_len = alen - d;
@@ -1033,6 +1043,7 @@ pub const Modular = struct {
         var b_idx: usize = @as(usize, bits) + 1;
         while (b_idx > 0) {
             b_idx -= 1;
+            if (cur_len == 0) return initZero(preinv.mod);
             if (cur_len > 1 or cur[0] != 1) {
                 cur_len = try preinv.mulModSlice(alloc, next, cur[0..cur_len], cur[0..cur_len], prod_buf);
                 std.mem.swap([]u64, &cur, &next);
@@ -1134,6 +1145,7 @@ pub const Modular = struct {
         var bit: usize = bit_len;
         while (bit > 0) {
             bit -= 1;
+            if (r_len == 0) return initZero(self.mod);
             if (r_len > 1 or res[0] != 1) {
                 r_len = try preinv.mulModSlice(alloc, tmp, res[0..r_len], res[0..r_len], prod_buf);
                 std.mem.swap([]u64, &res, &tmp);

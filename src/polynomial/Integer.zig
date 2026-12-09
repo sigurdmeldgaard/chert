@@ -1063,25 +1063,26 @@ pub const Integer = struct {
             }
 
             if (try_verify) {
-                const cand_buf = try alloc.alloc(IntegerCoeff, q_len);
-                @memset(cand_buf, .zero);
-                errdefer freeSlice(alloc, cand_buf);
+                var cand_buf: ?[]IntegerCoeff = try alloc.alloc(IntegerCoeff, q_len);
+                @memset(cand_buf.?, .zero);
+                errdefer if (cand_buf) |cb| freeSlice(alloc, cb);
                 if (primes_used == 1) {
                     const half_p = p >> 1;
                     for (0..q_len) |i| {
                         const v = qm.coeff(i);
                         const signed: i64 = if (v > half_p) -@as(i64, @intCast(p - v)) else @intCast(v);
-                        try cand_buf[i].setI64(alloc, signed);
+                        try cand_buf.?[i].setI64(alloc, signed);
                     }
                 } else {
                     var half_m = IntegerCoeff.zero;
                     defer half_m.deinit(alloc);
                     try half_m.shiftRightTrunc(alloc, &m_acc, 1);
                     for (0..q_len) |i| {
-                        cand_buf[i] = try symModCoeff(alloc, &q_acc[i], &m_acc, &half_m);
+                        cand_buf.?[i] = try symModCoeff(alloc, &q_acc[i], &m_acc, &half_m);
                     }
                 }
-                var cand = try fromOwnedNormalized(alloc, cand_buf);
+                var cand = try fromOwnedNormalized(alloc, cand_buf.?);
+                cand_buf = null;
                 errdefer cand.deinit(alloc);
 
                 var prod = try cand.mul(alloc, divisor);

@@ -435,3 +435,15 @@ fn oomWorkloadGroebner(alloc: std.mem.Allocator) !void {
 test "multivariate Groebner OOM safety" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, oomWorkloadGroebner, .{});
 }
+
+test "multivariate.Integer.mul handles maxInt(u64) degree without overflow" {
+    const alloc = std.testing.allocator;
+    const max_deg = std.math.maxInt(u64);
+    var a = try MPolyInt.fromTerms(alloc, 1, .lex, &.{Integer.one}, &.{max_deg});
+    defer a.deinit(alloc);
+    var b = try MPolyInt.fromTerms(alloc, 1, .lex, &.{Integer.one}, &.{0});
+    defer b.deinit(alloc);
+    var prod = try a.mul(alloc, &b);
+    defer prod.deinit(alloc);
+    try std.testing.expect(prod.eql(&a));
+}

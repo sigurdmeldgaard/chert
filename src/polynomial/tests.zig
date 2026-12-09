@@ -130,12 +130,12 @@ test "polynomial.Integer Karatsuba, modular GCD, resultant, discriminant, and He
 
     // Karatsuba vs schoolbook & exact division
     var big_a = try PolyInt.fromI64Slice(alloc, &.{
-        1,  -2, 3,  -4, 5,  -6, 7,  -8, 9,  -10, 11, -12,
+        1,  -2,  3,  -4,  5,  -6,  7,  -8,  9,  -10, 11, -12,
         13, -14, 15, -16, 17, -18, 19, -20, 21, -22, 23, -24,
     });
     defer big_a.deinit(alloc);
     var big_b = try PolyInt.fromI64Slice(alloc, &.{
-        -3, 5,  -7, 11, -13, 17, -19, 23, -29, 31, -37, 41,
+        -3,  5,  -7,  11, -13, 17, -19, 23, -29, 31, -37, 41,
         -43, 47, -53, 59, -61, 67, -71, 73, -79, 83,
     });
     defer big_b.deinit(alloc);
@@ -1009,4 +1009,137 @@ test "extended series (asin/atan/sinh/cosh/tanh/powQ), helpers, and modular CRT 
     var res_crt = try r1.resultant(alloc, &r2);
     defer res_crt.deinit(alloc);
     try std.testing.expect(!res_crt.isZero());
+}
+
+test "polynomial.Modular wrapped cyclic NTT CRT bounds and powMod edge cases" {
+    const alloc = std.testing.allocator;
+    const ntt = @import("ntt.zig");
+
+    // 49-bit FMA boundary (d = 512, q_len = 512, m = 1048573) and 30-bit boundary (d = 320, q_len = 514, m = 1759).
+    const cases = [_]struct { m: u64, d: usize, q_len: usize }{
+        .{ .m = 1048573, .d = 512, .q_len = 512 },
+        .{ .m = 1759, .d = 320, .q_len = 514 },
+    };
+    for (cases) |tc| {
+        const mod = try Modulus.init(tc.m);
+        const qc = try alloc.alloc(u64, tc.q_len);
+        defer alloc.free(qc);
+        @memset(qc, tc.m - 1);
+        const bc = try alloc.alloc(u64, tc.d + 1);
+        defer alloc.free(bc);
+        @memset(bc, tc.m - 1);
+        var q = try PolyMod.fromSlice(alloc, mod, qc);
+        defer q.deinit(alloc);
+        var b = try PolyMod.fromSlice(alloc, mod, bc);
+        defer b.deinit(alloc);
+        var a = try q.mul(alloc, &b);
+        defer a.deinit(alloc);
+        var qr = try a.divRem(alloc, &b);
+        defer qr.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), qr.r.coeffs.len);
+        try std.testing.expect(qr.q.eql(q));
+    }
+
+    // Direct mulModNtt wrap-around (a.len = 65, b.len = 4, n_lo = 64, bucket 3 has 5 terms).
+    for ([_]u64{ 11863279, 15797 }) |m| {
+        const mod = try Modulus.init(m);
+        var a: [65]u64 = undefined;
+        var b: [4]u64 = undefined;
+        @memset(&a, m - 1);
+        @memset(&b, m - 1);
+        var dst: [68]u64 = undefined;
+        try ntt.mulModNtt(alloc, mod, &dst, &a, &b);
+        try std.testing.expectEqual(@as(u64, 4), dst[3]);
+    }
+
+    // powMod and powModInteger with unreduced base of degree >= 2 * deg(modulus) >= 640.
+    const mod17 = try Modulus.init(17);
+    const fc = try alloc.alloc(u64, 321);
+    defer alloc.free(fc);
+    @memset(fc, 0);
+    fc[0] = 1;
+    fc[320] = 1;
+    const ac = try alloc.alloc(u64, 641);
+    defer alloc.free(ac);
+    @memset(ac, 0);
+    ac[640] = 1; // x^640 ≡ (-1)^2 ≡ 1 mod (x^320 + 1)
+    var f = try PolyMod.fromSlice(alloc, mod17, fc);
+    defer f.deinit(alloc);
+    var a = try PolyMod.fromSlice(alloc, mod17, ac);
+    defer a.deinit(alloc);
+    var pm1 = try a.powMod(alloc, 3, &f);
+    defer pm1.deinit(alloc);
+    try std.testing.expectEqualSlices(u64, &.{1}, pm1.coeffs);
+
+    var exp3 = try Integer.initI64(alloc, 3);
+    defer exp3.deinit(alloc);
+    var pm2 = try a.powModInteger(alloc, &exp3, &f);
+    defer pm2.deinit(alloc);
+    try std.testing.expectEqualSlices(u64, &.{1}, pm2.coeffs);
+
+    // powModInteger when an intermediate square reduces to 0 (x^4 mod x^2 == 0).
+    var x = try PolyMod.fromSlice(alloc, mod17, &.{ 0, 1 });
+    defer x.deinit(alloc);
+    var x2 = try PolyMod.fromSlice(alloc, mod17, &.{ 0, 0, 1 });
+    defer x2.deinit(alloc);
+    var exp4 = try Integer.initI64(alloc, 4);
+    defer exp4.deinit(alloc);
+    var pm_zero = try x.powModInteger(alloc, &exp4, &x2);
+    defer pm_zero.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), pm_zero.coeffs.len);
+}
+
+fn oomWorkloadPolyRationalSeries(alloc: std.mem.Allocator) !void {
+    var p_two = try PolyRat.fromI64Slice(alloc, &.{ 2, 1, -1 });
+    defer p_two.deinit(alloc);
+    var integ = try p_two.integral(alloc);
+    defer integ.deinit(alloc);
+    var inv = try p_two.invSeries(alloc, 5);
+    defer inv.deinit(alloc);
+
+    var p_one = try PolyRat.fromI64Slice(alloc, &.{ 1, 1, -1 });
+    defer p_one.deinit(alloc);
+    var lg = try p_one.logSeries(alloc, 5);
+    defer lg.deinit(alloc);
+    var isq = try p_one.invSqrtSeries(alloc, 5);
+    defer isq.deinit(alloc);
+
+    var p_zero = try PolyRat.fromI64Slice(alloc, &.{ 0, 1, -1 });
+    defer p_zero.deinit(alloc);
+    var sc = try p_zero.sinCosSeries(alloc, 5);
+    defer sc.sin.deinit(alloc);
+    defer sc.cos.deinit(alloc);
+}
+
+fn oomWorkloadPolyIntDivExact(alloc: std.mem.Allocator, prod: *const PolyInt, divisor: *const PolyInt) !void {
+    var q = try prod.divExact(alloc, divisor);
+    q.deinit(alloc);
+}
+
+test "polynomial.Rational series OOM safety and saturating Newton horizon" {
+    const alloc = std.testing.allocator;
+    try std.testing.checkAllAllocationFailures(alloc, oomWorkloadPolyRationalSeries, .{});
+
+    var coeffs_25: [25]i64 = undefined;
+    for (&coeffs_25, 0..) |*c, i| c.* = @as(i64, @intCast((i % 5))) + 1;
+    var d24 = try PolyInt.fromI64Slice(alloc, &coeffs_25);
+    defer d24.deinit(alloc);
+    var p48 = try d24.mul(alloc, &d24);
+    defer p48.deinit(alloc);
+    try std.testing.checkAllAllocationFailures(alloc, oomWorkloadPolyIntDivExact, .{ &p48, &d24 });
+
+    const huge_n: usize = (@as(usize, 1) << (@bitSizeOf(usize) - 1)) + 1;
+    var c2 = try PolyRat.fromI64Slice(alloc, &.{2});
+    defer c2.deinit(alloc);
+    var inv2 = try c2.invSeries(alloc, huge_n);
+    defer inv2.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 1), try inv2.num.coeffs[0].toInt(i64));
+    try std.testing.expectEqual(@as(i64, 2), try inv2.den.toInt(i64));
+
+    var c1 = try PolyRat.fromI64Slice(alloc, &.{1});
+    defer c1.deinit(alloc);
+    var isq1 = try c1.invSqrtSeries(alloc, huge_n);
+    defer isq1.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 1), try isq1.num.coeffs[0].toInt(i64));
+    try std.testing.expect(isq1.den.isOne());
 }

@@ -907,14 +907,15 @@ pub const Integer = struct {
         }
         var s1: [1]lump.Limb = undefined;
         const ba = a.asBig(&s1);
+        const a_ptr = if (a.isSmall()) ba.asInt() else a.heapPtr();
         if (!self.isSmall()) {
-            try self.heapPtr().shiftLeft(allocator, ba.asInt(), bits);
+            try self.heapPtr().shiftLeft(allocator, a_ptr, bits);
             self.demoteIfSmall(allocator);
             return;
         }
         var tmp = lump.Int.zero;
         defer tmp.deinit(allocator);
-        try tmp.shiftLeft(allocator, ba.asInt(), bits);
+        try tmp.shiftLeft(allocator, a_ptr, bits);
         try self.assignOwnedBig(allocator, &tmp);
     }
 
@@ -1171,8 +1172,10 @@ pub const Integer = struct {
         var sd: [1]lump.Limb = undefined;
         const bn = n.asBig(&sn);
         const bd = d.asBig(&sd);
+        const n_ptr = if (n.isSmall()) bn.asInt() else n.heapPtr();
+        const d_ptr = if (d.isSmall()) bd.asInt() else d.heapPtr();
         if (!self.isSmall()) {
-            try self.heapPtr().divExact(allocator, bn.asInt(), bd.asInt());
+            try self.heapPtr().divExact(allocator, n_ptr, d_ptr);
             self.demoteIfSmall(allocator);
             return;
         }
@@ -1260,6 +1263,7 @@ pub const Integer = struct {
             return;
         }
         if (!self.isSmall()) {
+            errdefer self.demoteIfSmall(allocator);
             try self.heapPtr().gcd(allocator, a.heapPtr(), b.heapPtr());
             self.demoteIfSmall(allocator);
             return;

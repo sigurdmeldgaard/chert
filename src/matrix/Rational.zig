@@ -508,9 +508,10 @@ pub const Rational = struct {
         a_int: *const MatInt,
         b_int: *const MatInt,
     ) Allocator.Error!?Rational {
+        if (a_int.rows != a_int.cols or b_int.rows != a_int.rows) return null;
         const n = a_int.rows;
         const k = b_int.cols;
-        if (k == 0) return try initZero(alloc, n, 0);
+        if (n == 0 or k == 0) return try initZero(alloc, n, k);
 
         // Find a precomputed 60-bit prime p such that A_int mod p is invertible.
         var p_iter = primes.CrtPrimeIter{};
@@ -845,7 +846,10 @@ pub const Rational = struct {
                             try cand_n.set(alloc, &x_mod[i]);
                         } else {
                             try cand_n.mul(alloc, &x_mod[i], &col_lcm);
-                            cand_n.remFloor(alloc, &cand_n, &p_pow) catch unreachable;
+                            cand_n.remFloor(alloc, &cand_n, &p_pow) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                error.DivisionByZero => unreachable,
+                            };
                         }
                         if (cand_n.order(&half_m) == .gt) try cand_n.sub(alloc, &cand_n, &p_pow);
                         try abs_cand.abs(alloc, &cand_n);
@@ -868,14 +872,20 @@ pub const Rational = struct {
                                 try x_scaled[i].set(alloc, &rec.num);
                             } else {
                                 try g_tmp.gcd(alloc, &col_lcm, &rec.den);
-                                scale_prev.divExact(alloc, &rec.den, &g_tmp) catch unreachable;
+                                scale_prev.divExact(alloc, &rec.den, &g_tmp) catch |err| switch (err) {
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                    error.DivisionByZero => unreachable,
+                                };
                                 if (!scale_prev.isOne()) {
                                     try col_lcm.mul(alloc, &col_lcm, &scale_prev);
                                     for (0..i) |prev| {
                                         if (!x_scaled[prev].isZero()) try x_scaled[prev].mul(alloc, &x_scaled[prev], &scale_prev);
                                     }
                                 }
-                                scale_prev.divExact(alloc, &col_lcm, &rec.den) catch unreachable;
+                                scale_prev.divExact(alloc, &col_lcm, &rec.den) catch |err| switch (err) {
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                    error.DivisionByZero => unreachable,
+                                };
                                 try x_scaled[i].mul(alloc, &rec.num, &scale_prev);
                             }
                         } else {
@@ -936,7 +946,12 @@ pub const Rational = struct {
         defer scale_c.deinit(alloc);
         for (0..k) |col| {
             const same_den = col_dens[col].eql(&total_den);
-            if (!same_den) scale_c.divExact(alloc, &total_den, &col_dens[col]) catch unreachable;
+            if (!same_den) {
+                scale_c.divExact(alloc, &total_den, &col_dens[col]) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DivisionByZero => unreachable,
+                };
+            }
             for (0..n) |i| {
                 const v = &col_nums[i * k + col];
                 if (v.isZero()) continue;
@@ -959,7 +974,7 @@ pub const Rational = struct {
         const k = rhs.num.cols;
 
         // Fast path: when both denominators are 1, avoid copying and per-row GCD scans before Dixon!
-        if (self.den.isOne() and rhs.den.isOne() and m == n and n >= 4) {
+        if (self.den.isOne() and rhs.den.isOne() and m == n and n >= 4 and k > 0) {
             if (try trySolveDixon(alloc, &self.num, &rhs.num)) |sol_mat| {
                 return .{ .unique = sol_mat };
             }
@@ -1012,7 +1027,7 @@ pub const Rational = struct {
         }
 
         // Fast path for square nonsingular systems (n >= 4): Dixon p-adic lifting + exact verification.
-        if (m == n and n >= 4) {
+        if (m == n and n >= 4 and k > 0) {
             if (try trySolveDixon(alloc, &a_int, &b_int)) |sol_mat| {
                 return .{ .unique = sol_mat };
             }

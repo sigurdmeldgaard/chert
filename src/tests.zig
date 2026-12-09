@@ -552,3 +552,68 @@ test "OOM safety and zero leaks under checkAllAllocationFailures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, oomWorkloadInteger, .{});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, oomWorkloadRational, .{});
 }
+
+test "Integer.shiftLeft and divExact self-aliasing with heap operands" {
+    const alloc = std.testing.allocator;
+
+    // Heap shiftLeft growth when self == a.
+    var x = try Integer.initU64(alloc, @as(u64, 1) << 62);
+    defer x.deinit(alloc);
+    try x.shiftLeft(alloc, &x, 2);
+    var exp_shift = try Integer.initU64(alloc, 1);
+    defer exp_shift.deinit(alloc);
+    try exp_shift.shiftLeft(alloc, &exp_shift, 64);
+    try std.testing.expect(x.eql(&exp_shift));
+
+    var one = try Integer.initI64(alloc, 1);
+    defer one.deinit(alloc);
+    var three = try Integer.initI64(alloc, 3);
+    defer three.deinit(alloc);
+
+    // Multi-limb divExact with self == d (same allocation) and self == n.
+    var d_orig = try Integer.initU64(alloc, 1);
+    defer d_orig.deinit(alloc);
+    try d_orig.shiftLeft(alloc, &d_orig, 64);
+    try d_orig.add(alloc, &d_orig, &one);
+
+    for ([_]usize{ 64, 128 }) |shift| {
+        var q_exp = try Integer.initU64(alloc, 1);
+        defer q_exp.deinit(alloc);
+        try q_exp.shiftLeft(alloc, &q_exp, shift);
+        try q_exp.add(alloc, &q_exp, &three);
+
+        var n = Integer.zero;
+        defer n.deinit(alloc);
+        try n.mul(alloc, &d_orig, &q_exp);
+
+        var d_alias = try d_orig.clone(alloc);
+        defer d_alias.deinit(alloc);
+        try d_alias.divExact(alloc, &n, &d_alias);
+        try std.testing.expect(d_alias.eql(&q_exp));
+
+        try n.divExact(alloc, &n, &d_orig);
+        try std.testing.expect(n.eql(&q_exp));
+    }
+}
+
+fn oomWorkloadIntegerGcdCanonical(alloc: std.mem.Allocator, a: *const Integer, b: *const Integer) !void {
+    var out = try Integer.initU64(alloc, @as(u64, 1) << 63);
+    defer {
+        if (!out.isSmall()) {
+            if (out.toInt(i63)) |_| @panic("non-canonical heap Integer after gcd OOM") else |_| {}
+        }
+        out.deinit(alloc);
+    }
+    try out.gcd(alloc, a, b);
+}
+
+test "Integer.gcd keeps canonical inline representation on OOM" {
+    const alloc = std.testing.allocator;
+    var a = try Integer.initU64(alloc, 3);
+    defer a.deinit(alloc);
+    try a.shiftLeft(alloc, &a, 128);
+    var b = try Integer.initU64(alloc, 5);
+    defer b.deinit(alloc);
+    try b.shiftLeft(alloc, &b, 128);
+    try std.testing.checkAllAllocationFailures(alloc, oomWorkloadIntegerGcdCanonical, .{ &a, &b });
+}
