@@ -1,0 +1,281 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  ZIG_VERSION: '0.17.1'
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-0.17.1-x86_64-linux
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          if [ ! -x "$HOME/.local/zig-0.17.1/zig" ]; then
+            mkdir -p "$HOME/.local/zig-0.17.1"
+            curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+            echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C "$HOME/.local/zig-0.17.1"
+            rm -f /tmp/zig.tar.xz
+          fi
+          echo "$HOME/.local/zig-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Build, unit tests, and C smoke (Debug + ReleaseFast)
+        run: |
+          zig version
+          zig build test
+          zig build test -Doptimize=ReleaseFast
+          zig build -Doptimize=ReleaseFast
+          zig build c-smoke -Doptimize=ReleaseFast
+          cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include \
+            tests/c_smoke.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -lchert -lm \
+            -o /tmp/chert_c_smoke_shared
+          /tmp/chert_c_smoke_shared
+
+  macos-aarch64:
+    name: macOS aarch64 (+ iOS cross-compile)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-0.17.1-aarch64-macos
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          if [ ! -x "$HOME/.local/zig-0.17.1/zig" ]; then
+            mkdir -p "$HOME/.local/zig-0.17.1"
+            curl -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz -o /tmp/zig.tar.xz
+            echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  /tmp/zig.tar.xz" | shasum -a 256 -c -
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C "$HOME/.local/zig-0.17.1"
+            rm -f /tmp/zig.tar.xz
+          fi
+          echo "$HOME/.local/zig-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Build, unit tests, install_name check, and C smoke
+        run: |
+          zig build -Doptimize=ReleaseFast
+          zig build test -Doptimize=ReleaseFast
+          zig build c-smoke -Doptimize=ReleaseFast
+          INSTALL_NAME="$(otool -D zig-out/lib/libchert.dylib | tail -n 1 | tr -d '[:space:]')"
+          echo "install_name: $INSTALL_NAME"
+          [ "$INSTALL_NAME" = "@rpath/libchert.0.dylib" ]
+          clang -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include \
+            tests/c_smoke.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -lchert -lm \
+            -o /tmp/chert_c_smoke_dylib
+          /tmp/chert_c_smoke_dylib
+
+      - name: Cross-compile static libchert.a for iOS (device + simulator)
+        run: |
+          mkdir -p build/ios-test
+          for pair in "aarch64-ios:iphoneos:ios-device:IOS" "aarch64-ios-simulator:iphonesimulator:ios-sim:IOSSIMULATOR"; do
+            IFS=':' read -r ZIG_TARGET SDK_NAME OUT_DIR EXPECTED_PLAT <<< "$pair"
+            SDK_PATH="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
+            cat > "build/ios-test/${OUT_DIR}-libc.txt" <<EOF
+          include_dir=${SDK_PATH}/usr/include
+          sys_include_dir=${SDK_PATH}/usr/include
+          cc_dir=
+          crt_dir=${SDK_PATH}/usr/lib
+          msvc_lib_dir=
+          kernel32_lib_dir=
+          darwin_sdk_dir=${SDK_PATH}
+          EOF
+            zig build -Dtarget="$ZIG_TARGET" -Dlinkage=static -Doptimize=ReleaseFast \
+              -Dlibc="build/ios-test/${OUT_DIR}-libc.txt" \
+              --prefix "build/${OUT_DIR}"
+            xcrun --sdk "$SDK_NAME" clang -arch arm64 -std=c99 -O2 -Wall -Wextra -Werror \
+              -I"build/${OUT_DIR}/include" tests/c_smoke.c \
+              "build/${OUT_DIR}/lib/libchert.a" -lm -o "build/ios-test/smoke_${OUT_DIR}"
+            otool -hv "build/ios-test/smoke_${OUT_DIR}" | grep -q "ARM64"
+            vtool -show-build "build/ios-test/smoke_${OUT_DIR}" | grep -q "platform ${EXPECTED_PLAT}"
+          done
+
+  windows-x86_64:
+    name: Windows x86_64 (static + DLL)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: C:\zig-0.17.1
+          key: zig-0.17.1-x86_64-windows
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        shell: pwsh
+        run: |
+          $zigExe = "C:\zig-0.17.1\zig.exe"
+          if (-not (Test-Path $zigExe)) {
+            $zipPath = "$env:TEMP\zig.zip"
+            Invoke-WebRequest -Uri "https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip" -OutFile $zipPath
+            $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e") {
+              throw "Zig SHA256 mismatch: $hash"
+            }
+            $tmpExtract = "$env:TEMP\zig-extract"
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpExtract
+            Expand-Archive -Path $zipPath -DestinationPath $tmpExtract
+            $inner = Get-ChildItem -Directory $tmpExtract | Select-Object -First 1
+            New-Item -ItemType Directory -Force -Path "C:\zig-0.17.1" | Out-Null
+            Copy-Item -Recurse -Force "$($inner.FullName)\*" "C:\zig-0.17.1"
+            Remove-Item -Recurse -Force $zipPath, $tmpExtract
+          }
+          "C:\zig-0.17.1" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build static + DLL, verify patched header, and run smoke tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          zig build test -Doptimize=ReleaseFast
+          zig build c-smoke -Doptimize=ReleaseFast
+          zig build -Dtarget=x86_64-windows-gnu -Dlinkage=dynamic -Doptimize=ReleaseFast --prefix build/win-dll
+          $hdr = Get-Content -Raw build/win-dll/include/chert.h
+          if ($hdr -notmatch '#    define CHERT_USE_DLL 1') {
+            throw "Expected CHERT_USE_DLL default to be 1 in DLL-only Windows header"
+          }
+          New-Item -ItemType Directory -Force -Path build/win-test | Out-Null
+          Copy-Item -Force build/win-dll/bin/chert.dll build/win-test/
+          zig cc -target x86_64-windows-gnu -std=c99 -O2 -Wall -Wextra -Werror `
+            -Ibuild/win-dll/include tests/c_smoke.c build/win-dll/lib/chert.lib -lm `
+            -o build/win-test/c_smoke_dll.exe
+          .\build\win-test\c_smoke_dll.exe
+
+  android-aarch64:
+    name: Android aarch64 (NDK + 16 KB ELF alignment)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-0.17.1-x86_64-linux
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          if [ ! -x "$HOME/.local/zig-0.17.1/zig" ]; then
+            mkdir -p "$HOME/.local/zig-0.17.1"
+            curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+            echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C "$HOME/.local/zig-0.17.1"
+            rm -f /tmp/zig.tar.xz
+          fi
+          echo "$HOME/.local/zig-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Cross-compile static (PIC) + shared (16 KB aligned) libchert for Android aarch64
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          test -d "$NDK"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          SYSROOT="$TOOLCHAIN/sysroot"
+          mkdir -p build/android-test
+          cat > build/android-test/android-libc.txt <<EOF
+          include_dir=${SYSROOT}/usr/include
+          sys_include_dir=${SYSROOT}/usr/include/aarch64-linux-android
+          cc_dir=${SYSROOT}/usr/lib/aarch64-linux-android/29
+          crt_dir=${SYSROOT}/usr/lib/aarch64-linux-android/29
+          msvc_lib_dir=
+          kernel32_lib_dir=
+          darwin_sdk_dir=
+          EOF
+          zig build -Dtarget=aarch64-linux-android.29 -Doptimize=ReleaseFast \
+            -Dlibc=build/android-test/android-libc.txt
+          readelf -hW zig-out/lib/libchert.so | grep -q "AArch64"
+          LOAD_LINES="$(readelf -lW zig-out/lib/libchert.so | awk '$1 == "LOAD" { print $NF }')"
+          test -n "$LOAD_LINES"
+          for align in $LOAD_LINES; do
+            ALIGN_DEC=$((align))
+            [ "$ALIGN_DEC" -ge 16384 ] && [ $((ALIGN_DEC % 16384)) -eq 0 ]
+          done
+          readelf -lW zig-out/lib/libchert.so | grep GNU_STACK | grep -q " RW "
+          ! (readelf -lW zig-out/lib/libchert.so | grep GNU_STACK | grep -q "RWE")
+          NDK_CC="$TOOLCHAIN/bin/aarch64-linux-android29-clang"
+          "$NDK_CC" -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include \
+            tests/c_smoke.c zig-out/lib/libchert.a -lm -o build/android-test/smoke_static
+          "$NDK_CC" -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include \
+            tests/c_smoke.c -Lzig-out/lib -lchert -lm -o build/android-test/smoke_shared
+
+  wasm32:
+    name: WebAssembly wasm32-freestanding reactor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-0.17.1-x86_64-linux
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          if [ ! -x "$HOME/.local/zig-0.17.1/zig" ]; then
+            mkdir -p "$HOME/.local/zig-0.17.1"
+            curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+            echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C "$HOME/.local/zig-0.17.1"
+            rm -f /tmp/zig.tar.xz
+          fi
+          echo "$HOME/.local/zig-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Build and execute freestanding chert.wasm (ReleaseFast + ReleaseSmall)
+        run: |
+          for opt in ReleaseFast ReleaseSmall; do
+            echo "=== Testing chert.wasm ($opt) ==="
+            zig build wasm -Doptimize="$opt"
+            node -e '
+              const fs = require("fs");
+              const assert = require("assert");
+              (async () => {
+                const bytes = fs.readFileSync("zig-out/bin/chert.wasm");
+                const mod = await WebAssembly.compile(bytes);
+                assert.deepStrictEqual(WebAssembly.Module.imports(mod), [], "expected zero imports");
+                const { exports: e } = await WebAssembly.instantiate(mod, {});
+                const vPtr = e.chert_version();
+                const mem8 = () => new Uint8Array(e.memory.buffer);
+                const dv = () => new DataView(e.memory.buffer);
+                let end = vPtr;
+                while (mem8()[end] !== 0) end++;
+                const version = Buffer.from(e.memory.buffer, vPtr, end - vPtr).toString("utf8");
+                assert.ok(version.startsWith("0.1.0"), `unexpected version: ${version}`);
+                const scratch = e.chert_alloc_scratch(32);
+                assert.notStrictEqual(scratch, 0);
+                assert.strictEqual(e.chert_integer_from_i64(6n, scratch), 0);
+                assert.strictEqual(e.chert_integer_from_i64(7n, scratch + 4), 0);
+                assert.strictEqual(e.chert_integer_create(scratch + 8), 0);
+                const a = dv().getUint32(scratch, true);
+                const b = dv().getUint32(scratch + 4, true);
+                const dst = dv().getUint32(scratch + 8, true);
+                assert.strictEqual(e.chert_integer_mul(dst, a, b), 0);
+                assert.strictEqual(e.chert_integer_to_i64(dst, scratch + 16), 0);
+                assert.strictEqual(dv().getBigInt64(scratch + 16, true), 42n);
+                e.chert_integer_destroy(dst);
+                e.chert_integer_destroy(b);
+                e.chert_integer_destroy(a);
+                e.chert_free_scratch(scratch, 32);
+                console.log(`chert.wasm (${process.argv[1]}) OK: version=${version}, 6*7=42`);
+              })().catch((err) => { console.error(err); process.exit(1); });
+            ' "$opt"
+          done

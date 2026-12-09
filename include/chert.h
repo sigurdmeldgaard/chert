@@ -7,9 +7,12 @@
 #include <stdint.h>
 
 #if defined(_WIN32) || defined(__CYGWIN__)
+#  ifndef CHERT_USE_DLL
+#    define CHERT_USE_DLL 0
+#  endif
 #  if defined(CHERT_BUILDING_DLL)
 #    define CHERT_API __declspec(dllexport)
-#  elif defined(CHERT_USE_DLL)
+#  elif CHERT_USE_DLL
 #    define CHERT_API __declspec(dllimport)
 #  else
 #    define CHERT_API

@@ -11,12 +11,49 @@
 
 const std = @import("std");
 
+/// Returns `include/chert.h` directly unless building a Windows DLL-only install (`-Dlinkage=dynamic`),
+/// in which case `CHERT_USE_DLL` defaults to `1` in the installed header.
+fn resolveChertHeader(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    linkage: ?std.builtin.LinkMode,
+) std.Build.LazyPath {
+    if (!(target.result.os.tag == .windows and linkage == .dynamic)) {
+        return b.path("include/chert.h");
+    }
+    b.dependOnFileContents(b.path("include/chert.h"));
+    const rel = b.root.join(b.allocator, "include/chert.h") catch @panic("OOM");
+    const raw = rel.root_dir.handle.readFileAlloc(
+        b.graph.io,
+        rel.sub_path,
+        b.allocator,
+        .limited(1024 * 1024),
+    ) catch @panic("failed to read include/chert.h");
+    const needle = "#    define CHERT_USE_DLL 0";
+    const repl = "#    define CHERT_USE_DLL 1";
+    const idx = std.mem.indexOf(u8, raw, needle) orelse @panic("missing CHERT_USE_DLL default in include/chert.h");
+    const patched = std.fmt.allocPrint(
+        b.allocator,
+        "{s}{s}{s}",
+        .{ raw[0..idx], repl, raw[idx + needle.len ..] },
+    ) catch @panic("OOM");
+    const wf = b.addWriteFiles();
+    return wf.add("chert.h", patched);
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const linkage = b.option(std.builtin.LinkMode, "linkage", "Library linkage (static or dynamic)");
     const strip_opt = b.option(bool, "strip", "Strip debug symbols");
     const strip = strip_opt orelse (optimize != .debug);
+    const libc_file_opt = b.option(
+        []const u8,
+        "libc",
+        "Path to a Zig libc specification file applied to target C-ABI libraries (e.g. Android NDK or iOS SDK)",
+    );
+    const target_libc_file: ?std.Build.LazyPath = if (libc_file_opt) |p| .{ .cwd_relative = p } else null;
+    const chert_header_lp = resolveChertHeader(b, target, linkage);
 
     // On x86_64 Debug builds, `lump` links an auxiliary `+bmi2,+adx` object requiring LLVM codegen.
     const use_llvm: ?bool = if (target.result.cpu.arch == .x86_64 and optimize == .debug) true else null;
@@ -40,11 +77,13 @@ pub fn build(b: *std.Build) void {
 
     // Narrow opaque-handle C ABI library (`libchert` + `include/chert.h`).
     const link_libc = target.result.os.tag != .freestanding;
+    const is_android = target.result.abi.isAndroid();
     const c_api_static_mod = b.createModule(.{
         .root_source_file = b.path("src/c_api.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = link_libc,
+        .pic = if (is_android) true else null,
         .strip = strip,
         .imports = &.{
             .{ .name = "lump", .module = lump_mod },
@@ -56,9 +95,9 @@ pub fn build(b: *std.Build) void {
         .root_module = c_api_static_mod,
         .use_llvm = use_llvm,
     });
-    static_lib.installHeader(b.path("include/chert.h"), "chert.h");
+    static_lib.installHeader(chert_header_lp, "chert.h");
 
-    const is_wasm = target.result.cpu.arch.isWasm();
+    const supports_shared = !target.result.cpu.arch.isWasm() and target.result.os.tag != .freestanding;
     const c_api_shared_mod = b.createModule(.{
         .root_source_file = b.path("src/c_api.zig"),
         .target = target,
@@ -76,14 +115,38 @@ pub fn build(b: *std.Build) void {
         .version = .{ .major = 0, .minor = 1, .patch = 0 },
         .use_llvm = use_llvm,
     });
-    shared_lib.installHeader(b.path("include/chert.h"), "chert.h");
+    shared_lib.installHeader(chert_header_lp, "chert.h");
+    if (is_android) {
+        // Android API 35+ requires 16 KB ELF PT_LOAD alignment (ps16k).
+        shared_lib.link_z_max_page_size = 16384;
+    }
+    if (target.result.os.tag.isDarwin()) {
+        shared_lib.install_name = "@rpath/libchert.0.dylib";
+        shared_lib.headerpad_max_install_names = true;
+    }
+    if (target_libc_file) |lf| {
+        static_lib.setLibCFile(lf);
+        shared_lib.setLibCFile(lf);
+    }
 
     if (b.isRoot()) {
         const want_static = linkage == null or linkage == .static;
-        const want_shared = !is_wasm and (linkage == null or linkage == .dynamic);
-        if (want_static) b.installArtifact(static_lib);
-        if (want_shared) b.installArtifact(shared_lib);
-        b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("include/chert.h"), .header, "chert.h").step);
+        const want_shared = (linkage == null and supports_shared) or linkage == .dynamic;
+        if (target.result.os.tag == .windows) {
+            if (want_static) {
+                b.getInstallStep().dependOn(&b.addInstallFileWithDir(static_lib.getEmittedBin(), .lib, "libchert.a").step);
+            }
+            if (want_shared) {
+                b.getInstallStep().dependOn(&b.addInstallArtifact(shared_lib, .{
+                    .h_dir = .disabled,
+                    .implib_dir = .{ .override = .lib },
+                }).step);
+            }
+        } else {
+            if (want_static) b.installArtifact(static_lib);
+            if (want_shared) b.installArtifact(shared_lib);
+        }
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(chert_header_lp, .header, "chert.h").step);
 
         // Standalone wasm32-freestanding reactor module exporting all chert_* C ABI symbols
         const wasm_target = b.resolveTargetQuery(.{

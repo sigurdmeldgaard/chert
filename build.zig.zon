@@ -5,7 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .lump = .{
-            .path = "../lump",
+            .url = "https://github.com/sigurdmeldgaard/lump/archive/78b36415f841e1a7d82f000ce3ed2d853f8c031d.tar.gz",
+            .hash = "lump-0.1.0-WmmAEKTtGQB5K71zWAyKA87QSwjmmmzKfvrGhRE-kOK-",
         },
     },
     .paths = .{
